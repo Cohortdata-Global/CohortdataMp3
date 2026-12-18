@@ -34,7 +34,7 @@ RUNNER = None                     # only one batch runs at a time (YouTube + API
 DONE_STATES = ("approved", "skipped", "duplicate")
 LABEL = {"waiting": "Waiting", "downloading": "Downloading", "downloaded": "Queued for processing",
          "processing": "Processing", "review": "Ready for review", "approved": "Approved",
-         "failed": "Problem", "skipped": "Skipped", "duplicate": "Already in another batch"}
+         "failed": "Problem", "skipped": "Skipped", "duplicate": "Already in another batch", "reserved": "Adding"}
 
 
 # ======================================================================= settings + .env
@@ -333,7 +333,8 @@ def delete_batch(name):
     b = BATCHES.get(name)
     if not b:
         raise ValueError("No such batch")
-    if b.get("ever_started") or any(it["status"] not in ("waiting", "duplicate") for it in b["items"]):
+    if b.get("ever_started") or b.get("_importing") or \
+            any(it["status"] not in ("waiting", "duplicate", "downloaded") for it in b["items"]):
         raise ValueError("This batch has already started. Its folder is kept; delete it in File Explorer if you really want to.")
     with LOCK:
         BATCHES.pop(name, None)
@@ -420,7 +421,9 @@ def summary(b):
             "run_s": b.get("run_s", 0) + ((time.time() - RUNNER.t0) if RUNNER and RUNNER.b is b and RUNNER.alive() else 0),
             "pause": b.get("pause"), "sent": b.get("sent"), "source": b.get("source"), "created": b.get("created"),
             "dir": b["dir"], "dupes": len(b.get("dupes", [])), "invalid": len(b.get("invalid", [])),
-            "free_gb": free_gb(b["dir"]),
+            "free_gb": free_gb(b["dir"]), "kind": b.get("kind", "excel"),
+            "importing": b.get("_importing"),
+            "no_dl": bool(RUNNER and RUNNER.b is b and RUNNER.alive() and RUNNER.no_dl),
         }
 
 
@@ -498,22 +501,22 @@ def rebuild_outputs(b):
         for i in items:
             if i["status"] in ("failed", "skipped") and i.get("err"):
                 e = i["err"]
-                probs.append([len(probs) + 1, i["code"], i["url"], i["title"], "Download" if i["stage"] == "download" else "Processing",
+                probs.append([len(probs) + 1, i["code"], i["url"] or i.get("orig", ""), i["title"], "Download" if i["stage"] == "download" else "Processing",
                               e["title"], e["fix"], e.get("detail", ""), e.get("when", ""),
                               "Skipped" if i["status"] == "skipped" else "Open"])
         not_in = [[x["row"], x["text"], x["why"]] for x in invalid + dupes] + \
                  [[i["row"], i["url"], i["note"]] for i in items if i["status"] == "duplicate"]
         if probs or not_in or p["errors"].exists():
             write_xlsx(p["errors"], [
-                ("Problems", ["No", "Recording", "YouTube link", "Title", "Stage", "Problem", "What to do",
+                ("Problems", ["No", "Recording", "YouTube link / file", "Title", "Stage", "Problem", "What to do",
                               "Details", "When", "Status"], probs),
                 ("Not in this batch", ["Sheet row", "Link / text", "Why"], not_in)])
-        idx = [[i["code"], i["url"], i["title"], core.hms(i["duration"]) if i["duration"] else "",
+        idx = [[i["code"], i["url"] or i.get("orig", ""), i["title"], core.hms(i["duration"]) if i["duration"] else "",
                 LABEL.get(i["status"], i["status"]), len(i["patients"]),
                 sum(1 for pp in i["patients"] if pp["camera"]), Path(i["file"]).name if i["file"] else "", i["note"]]
                for i in items]
-        write_xlsx(p["index"], [("Recordings", ["Recording", "YouTube link", "Title", "Length", "Status",
-                                                "Patients", "Camera", "Downloaded file", "Note"], idx)])
+        write_xlsx(p["index"], [("Recordings", ["Recording", "YouTube link / file", "Title", "Length", "Status",
+                                                "Patients", "Camera", "Audio file", "Note"], idx)])
 
 
 _reg = {"t": 0}
@@ -540,7 +543,7 @@ def write_registry(force=False):
 
 
 # ======================================================================= checks before start / resume
-def preflight(b):
+def preflight(b, no_dl=False):
     """Returns an AppError for the first blocking problem, or None. Also warns about space."""
     s, cfg = settings(), env()
     d = Path(b["dir"])
@@ -556,7 +559,7 @@ def preflight(b):
     tl = tools()
     if not (tl["ffmpeg"] and tl["ffprobe"]):
         return AppError("FFMPEG", "ffmpeg / ffprobe not found")
-    need_dl = any(i["status"] in ("waiting", "downloading") for i in b["items"])
+    need_dl = not no_dl and any(i["status"] in ("waiting", "downloading") for i in b["items"])
     if need_dl and tl["ytdlp"] == "missing":
         return AppError("YTDLP_OLD", "yt-dlp is not installed")
     if need_dl and not tl["deno"]:
@@ -637,8 +640,8 @@ def classify(e, stage):
 
 
 class Runner:
-    def __init__(self, b, only=None):
-        self.b, self.only = b, (set(only) if only else None)
+    def __init__(self, b, only=None, no_dl=False):
+        self.b, self.only, self.no_dl = b, (set(only) if only else None), no_dl
         self.stop, self.done, self.t0 = False, False, time.time()
         self.threads, self.fails_in_row = [], 0
         self._ex = None
@@ -675,6 +678,8 @@ class Runner:
             b["pause"] = {"code": err.code, "title": err.title, "fix": err.fix, "detail": err.detail,
                           "when": datetime.now().strftime("%Y-%m-%d %H:%M")}
         actions = ["resume", "stop"] if err.code != "OFFLINE" else ["stop"]
+        if err.code in ("YT_BLOCK", "YTDLP_OLD", "DENO"):
+            actions.insert(1, "process_only")
         alert("stop", f"{b['name']} paused: {err.title}", err.detail, err.fix, batch=b["name"],
               item=it["code"] if it else None, actions=actions)
         save(b, force=True)
@@ -691,7 +696,7 @@ class Runner:
     def dl_loop(self):
         s = settings()
         while not (self.done or self.stop):
-            if self.b.get("pause"):
+            if self.b.get("pause") or self.no_dl:
                 time.sleep(1); continue
             fg = free_gb(self.b["dir"])
             if fg is not None and fg < s["min_free_gb"]:
@@ -751,10 +756,12 @@ class Runner:
                     self.pause(AppError("DRIVE", f"{b['dir']} disappeared"))
                 with LOCK:
                     busy = [i for i in b["items"] if self.scope(i) and i["status"] in ("downloading", "processing")]
-                    todo = [i for i in b["items"] if self.scope(i) and i["status"] in ("waiting", "downloaded")]
+                    todo = [i for i in b["items"] if self.scope(i) and
+                            i["status"] in (("downloaded",) if self.no_dl else ("waiting", "downloaded"))]
+                    importing = b.get("_importing")
                 if self.stop and not busy:
                     break
-                if not busy and not todo and not b.get("pause"):
+                if not busy and not todo and not importing and not b.get("pause"):
                     break
                 save(b)
                 if _locked_warned and time.time() - last_out > 30:
@@ -783,6 +790,10 @@ class Runner:
             sm = summary(b)
             if self.stop:
                 alert("info", f"{b['name']} stopped", "Press Start to continue where it left off.", batch=b["name"])
+            elif self.no_dl and sm["counts"].get("waiting"):
+                alert("ok", f"{b['name']}: downloaded files are processed",
+                      f"{sm['counts']['waiting']} still to download. Press Continue when YouTube allows, or add them by hand.",
+                      batch=b["name"])
             elif sm["state"] == "attention":
                 alert("warn", f"{b['name']}: finished with {sm['failed']} problem(s)",
                       "See the Problems list or the errors Excel.", batch=b["name"], actions=["open_errors"])
@@ -875,7 +886,7 @@ class Runner:
                 self.fails_in_row = 0
                 self.pause(AppError("YT_BLOCK", f"3 downloads in a row failed. Last: {err.detail}"), it)
                 return
-        if err.code in ("DL_FAIL", "BAD_FILE") and it["attempts"] < 2:   # automatic retry
+        if err.code in ("DL_FAIL", "BAD_FILE") and it["attempts"] < 2 and it.get("url"):   # automatic retry
             with LOCK:
                 it["attempts"] += 1
                 if err.code == "BAD_FILE" and it["file"]:
@@ -943,8 +954,9 @@ def busy_runner():
     return r if r and r.alive() else None
 
 
-def start(name, only=None):
-    """Start / continue a batch. only: limit to these recording numbers (used by Retry / Add file)."""
+def start(name, only=None, no_dl=False):
+    """Start / continue a batch. only: limit to these recording numbers (used by Retry / Add file).
+    no_dl: only process files already downloaded or added by hand (YouTube left alone)."""
     global RUNNER
     b = BATCHES.get(name)
     if not b:
@@ -956,9 +968,10 @@ def start(name, only=None):
         if r.b is b:
             if only is None: r.only = None
             else: r.add(only)
+            if not no_dl and r.no_dl and only is None: r.no_dl = False
             return
         raise ValueError(f"{r.b['name']} is running. Stop it first - one batch at a time keeps YouTube and the APIs happy.")
-    err = preflight(b)
+    err = preflight(b, no_dl)
     if err:
         with LOCK:
             b["pause"] = {"code": err.code, "title": err.title, "fix": err.fix, "detail": err.detail,
@@ -972,7 +985,7 @@ def start(name, only=None):
         for it in b["items"]:
             if it["status"] == "downloading": it["status"] = "waiting"
             if it["status"] == "processing": it["status"] = "downloaded"
-    RUNNER = Runner(b, only)
+    RUNNER = Runner(b, only, no_dl or b.get("kind") == "folder")
     RUNNER.start()
     save(b, force=True)
 
@@ -983,16 +996,37 @@ def resume(name):
         raise ValueError("No such batch")
     r = busy_runner()
     if r and r.b is b:
-        err = preflight(b)
+        err = preflight(b, b.get("kind") == "folder")
         if err:
             alert("stop", f"Still can't continue: {err.title}", err.detail, err.fix, batch=name, actions=["resume", "stop"])
             return
         with LOCK: b["pause"] = None
+        r.no_dl = b.get("kind") == "folder"
         alert("ok", f"{name} continues", batch=name)
         save(b, force=True)
         return
     with LOCK: b["pause"] = None
     start(name)
+
+
+def process_only(name):
+    """YouTube is blocking: keep processing what is already downloaded / added by hand."""
+    b = BATCHES.get(name)
+    if not b:
+        raise ValueError("No such batch")
+    r = busy_runner()
+    if r and r.b is b:
+        r.no_dl = True
+        with LOCK:
+            b["pause"] = None
+            for it in b["items"]:
+                if it["status"] == "downloading": it.update(status="waiting", speed=0, eta=None)
+        alert("info", f"{name}: processing downloaded files only",
+              "YouTube downloads are paused. Press Continue later to download the rest.", batch=name)
+        save(b, force=True)
+        return
+    with LOCK: b["pause"] = None
+    start(name, no_dl=True)
 
 
 def stop(name):
@@ -1034,6 +1068,8 @@ def retry(name, code, ai=False):
         if it["status"] in ("downloading", "processing"):
             raise ValueError("It's working on this one right now.")
         e = (it.get("err") or {}).get("code")
+        if not it.get("url") and (not it["file"] or not Path(it["file"]).exists() or e == "BAD_FILE"):
+            raise ValueError("This file can't be read. Replace it with Add file (a good copy of the audio).")
         if it["stage"] == "download" or not it["file"] or not Path(it["file"]).exists() or e == "BAD_FILE":
             if it["file"] and e == "BAD_FILE":
                 Path(it["file"]).unlink(missing_ok=True)
@@ -1068,7 +1104,7 @@ def unskip(name, code):
     with LOCK:
         if it["status"] != "skipped":
             return
-        it.update(status="downloaded" if it["file"] and Path(it["file"]).exists() else "waiting",
+        it.update(status="downloaded" if it["file"] and Path(it["file"]).exists() else ("waiting" if it.get("url") else "failed"),
                   err=None, stage="", note="restored")
     save(b, force=True); rebuild_outputs(b)
 
@@ -1116,18 +1152,207 @@ def add_file(name, code, tmp_path, filename):
     except AppError as e:
         raise ValueError(f"This file has no usable audio: {e.detail}")
     d = P(b)["dl"]; d.mkdir(parents=True, exist_ok=True)
-    for f in d.glob(f"*[[]{it['vid']}[]]*"):
-        f.unlink(missing_ok=True)
-    dest = d / f"{it['code']} [{it['vid']}]{ext}"
+    if it["vid"]:
+        for f in d.glob(f"*[[]{it['vid']}[]]*"):
+            f.unlink(missing_ok=True)
+        dest = d / f"{it['code']} [{it['vid']}]{ext}"
+    else:
+        if it["file"] and Path(it["file"]).parent == d:
+            Path(it["file"]).unlink(missing_ok=True)
+        dest = d / f"{it['code']} {_safe_stem(filename)}{ext}"
     shutil.move(str(tmp_path), dest)
     w = P(b)["work"] / it["code"]
     for f in ("transcript.json", "pii.json", "segments.json"):
         (w / f).unlink(missing_ok=True)
     with LOCK:
         it.update(status="downloaded", file=str(dest), size=dest.stat().st_size, duration=secs, pct=100,
-                  err=None, stage="", attempts=0, note="file added by hand")
+                  err=None, stage="", attempts=0, note="file added by hand",
+                  title=it["title"] or Path(filename).stem)
     save(b, force=True); rebuild_outputs(b)
     _kick(b, it)
+
+
+# ======================================================================= batches from a folder of audio files
+AUDIO_EXT = (".m4a", ".mp3", ".wav", ".aac", ".ogg", ".opus", ".webm", ".flac", ".wma",
+             ".mp4", ".mkv", ".mov", ".m4v", ".avi")
+ID_IN_NAME = re.compile(r"(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{11})(?![A-Za-z0-9_-])")
+CODE_IN_NAME = re.compile(r"^\s*V(\d{1,4})(?!\d)", re.I)
+
+
+def _safe_stem(filename, n=60):
+    st = Path(str(filename).replace("\\", "/")).stem
+    return (re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", st).strip(" ._") or "audio")[:n]
+
+
+def fingerprint(path):
+    """Same audio file twice? size + first and last 1 MB (fast, also for big files)."""
+    import hashlib
+    p = Path(path); size = p.stat().st_size; h = hashlib.sha1(str(size).encode())
+    with open(p, "rb") as f:
+        h.update(f.read(1 << 20))
+        if size > 2 << 20:
+            f.seek(-(1 << 20), 2); h.update(f.read())
+    return h.hexdigest()[:20]
+
+
+def _known(exclude=None):
+    """Fingerprints + YouTube IDs already in other batches (not failed/skipped)."""
+    fps, vids = {}, {}
+    with LOCK:
+        for ob in BATCHES.values():
+            if ob is exclude:
+                continue
+            for it in ob["items"]:
+                if it["status"] in ("failed", "skipped", "duplicate"):
+                    continue
+                if it.get("fp"): fps.setdefault(it["fp"], f"{ob['name']} ({it['code']})")
+                if it.get("vid"): vids.setdefault(it["vid"], f"{ob['name']} ({it['code']})")
+    return fps, vids
+
+
+def create_folder_batch(name):
+    """Empty batch that is filled with audio files you downloaded yourselves (no YouTube)."""
+    name = clean_name(name)
+    if not name:
+        raise ValueError("Please give the batch a name, e.g. Batch_5")
+    r = root()
+    try:
+        r.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        raise ValueError(f"Can't create the main folder {r}: {e}. Check Settings > Main folder.")
+    if name in BATCHES or (r / name).exists():
+        raise ValueError(f"A batch called {name} already exists in {r}. Choose another name (e.g. {name}_b).")
+    b = {"name": name, "code": "", "kind": "folder", "dir": str(r / name), "source": "audio files", "created": time.time(),
+         "started": None, "run_s": 0, "items": [], "dupes": [], "invalid": [], "pause": None, "sent": None,
+         "ever_started": False}
+    with LOCK:
+        b["code"] = batch_code(name)
+        BATCHES[name] = b
+    p = P(b)
+    for k in ("dl", "audio", "tx", "cam", "work"):
+        p[k].mkdir(parents=True, exist_ok=True)
+    save(b, force=True)
+    return b
+
+
+def import_file(b, src, orig_name, move=False, known=None):
+    """Add one audio file to a folder batch. Returns (result, message): added / duplicate / bad."""
+    src = Path(src); orig = str(orig_name).replace("\\", "/")
+    if b.get("sent"):
+        raise ValueError("Batch already sent - locked.")
+    if Path(orig).suffix.lower() not in AUDIO_EXT:
+        return "bad", "not an audio/video file"
+    try:
+        secs, _ = core.probe(src)
+    except AppError as e:
+        with LOCK: b["invalid"].append({"row": "", "text": orig, "why": f"no usable audio ({e.detail[:80]})"})
+        return "bad", "no usable audio"
+    fp = fingerprint(src)
+    fps, vids = known if known is not None else _known(b)
+    m = re.search(r"\[([A-Za-z0-9_-]{11})\]", orig)        # yt-dlp style names keep the YouTube ID
+    vid = m.group(1) if m else ""
+    with LOCK:
+        mine = {it.get("fp") for it in b["items"]}
+        if fp in mine:
+            b["dupes"].append({"row": "", "text": orig, "why": "same audio file added twice"})
+            return "duplicate", "same file already in this batch"
+        n = len(b["items"]) + 1
+        it = new_item(n, "", vid, Path(orig).stem)
+        it.update(url=f"https://www.youtube.com/watch?v={vid}" if vid else "", orig=orig, fp=fp, source="file",
+                  status="reserved")
+        b["items"].append(it)
+    other = fps.get(fp) or (vids.get(vid) if vid else None)
+    if other:
+        with LOCK: it.update(status="duplicate", note=f"already in {other}")
+        return "duplicate", f"already in {other}"
+    dest = P(b)["dl"] / f"{it['code']} {_safe_stem(orig)}{Path(orig).suffix.lower()}"
+    try:
+        if move: shutil.move(str(src), dest)
+        else: shutil.copy2(src, dest)
+    except Exception as e:
+        with LOCK: b["items"].remove(it)
+        err = core.os_error(e)
+        raise ValueError(err.title + ": " + err.fix if err else f"Couldn't copy the file: {e}")
+    with LOCK:
+        it.update(status="downloaded", file=str(dest), size=dest.stat().st_size, duration=secs, pct=100,
+                  note="added from folder")
+    fps[fp] = f"{b['name']} ({it['code']})"
+    return "added", it["code"]
+
+
+def finish_import(name, autostart=False):
+    b = BATCHES.get(name)
+    if not b:
+        raise ValueError("No such batch")
+    with LOCK:
+        b.pop("_importing", None)
+        b["items"] = [i for i in b["items"] if i["status"] != "reserved"]
+    save(b, force=True); rebuild_outputs(b); write_registry(force=True)
+    c = counts(b)
+    if autostart and c.get("downloaded"):
+        start(name, no_dl=True)
+    return {"added": c.get("downloaded", 0), "duplicates": c.get("duplicate", 0) + len(b["dupes"]),
+            "bad": len(b["invalid"])}
+
+
+def import_path(name, folder, autostart=True):
+    """Copy every audio file from a folder on this PC (subfolders too) into a folder batch, in the background."""
+    b = BATCHES.get(name)
+    folder = Path(str(folder).strip().strip('"'))
+    if not folder.is_dir():
+        raise ValueError(f"Folder not found: {folder}")
+    files = sorted([f for f in folder.rglob("*") if f.is_file() and f.suffix.lower() in AUDIO_EXT
+                    and not f.name.startswith(("~", "."))], key=lambda f: str(f.relative_to(folder)).lower())
+    if not files:
+        raise ValueError("No audio files (m4a, mp3, wav, mp4 ...) in that folder.")
+    need = sum(f.stat().st_size for f in files) / 1e9
+    fg = free_gb(root())
+    if fg is not None and need + settings()["min_free_gb"] > fg:
+        raise ValueError(f"Not enough space: the files need {need:.1f} GB, {fg:.1f} GB is free.")
+    b["_importing"] = {"done": 0, "total": len(files), "from": str(folder)}
+
+    def work():
+        known = _known(b)
+        try:
+            for k, f in enumerate(files, 1):
+                try:
+                    import_file(b, f, str(f.relative_to(folder)), known=known)
+                except Exception as e:
+                    with LOCK: b["invalid"].append({"row": "", "text": str(f.relative_to(folder)), "why": str(e)[:150]})
+                b["_importing"]["done"] = k
+                if k % 10 == 0: save(b)
+        finally:
+            res = finish_import(name, autostart=False)
+            alert("ok", f"{name}: {res['added']} files added", f"{res['duplicates']} duplicates and {res['bad']} unreadable files left out.",
+                  batch=name)
+            if autostart and res["added"]:
+                try: start(name, no_dl=True)
+                except Exception as e: alert("warn", f"{name} didn't start", str(e), batch=name)
+    threading.Thread(target=work, daemon=True).start()
+    return {"files": len(files), "gb": round(need, 2)}
+
+
+def match_file(name, tmp_path, filename):
+    """Excel batch: attach a hand-downloaded file to its recording. The file name must start with the
+    recording number (V005 ...) or contain the YouTube video ID."""
+    b = BATCHES.get(name)
+    if not b:
+        raise ValueError("No such batch")
+    base = Path(filename).name
+    with LOCK:
+        cand = [it for it in b["items"] if it["status"] in ("waiting", "failed", "skipped", "downloaded")]
+        hit = None
+        m = CODE_IN_NAME.match(base)
+        if m:
+            hit = next((it for it in cand if it["n"] == int(m.group(1))), None)
+        if not hit:
+            ids = set(ID_IN_NAME.findall(base))
+            hit = next((it for it in cand if it["vid"] and it["vid"] in ids), None)
+    if not hit:
+        return {"file": base, "matched": None,
+                "why": "no recording number (V005 ...) or YouTube ID in the name, or that recording is already done"}
+    add_file(name, hit["code"], Path(tmp_path), base)
+    return {"file": base, "matched": hit["code"]}
 
 
 def recut(name, code, patients):

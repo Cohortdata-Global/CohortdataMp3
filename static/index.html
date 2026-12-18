@@ -80,6 +80,12 @@ main{max-width:1240px;margin:0 auto;padding:22px 24px 80px}
 .flow span{padding:4px 12px 4px 0}
 .flow span+span::before{content:"";display:inline-block;width:14px;height:1px;background:var(--ink3);vertical-align:middle;margin-right:12px}
 
+.ways{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:10px 0 14px}
+.way{border:1px solid var(--line);background:#FAFBFC;border-radius:var(--r);padding:10px 14px;text-align:left;cursor:pointer}
+.way b{display:block}.way span{font-size:.84rem;color:var(--ink2)}
+.way.on{border-color:var(--signal);background:var(--signal-soft);box-shadow:inset 0 0 0 1px var(--signal)}
+@media (max-width:900px){.ways{grid-template-columns:1fr}}
+
 /* batch list */
 .blist{display:grid;gap:12px}
 .bcard{display:grid;grid-template-columns:200px 1fr 230px;gap:22px;align-items:center;cursor:pointer}
@@ -242,7 +248,7 @@ function showToasts(){
     if (seenAlerts.has(a.id) || a.level === "stop") continue;
     seenAlerts.add(a.id);
     if (Date.now()/1000 - a.time > 120) continue;   // old ones live in the Problems list
-    if (box.children.length >= 4) box.lastElementChild.remove();
+    if (box.children.length >= 3) box.lastElementChild.remove();
     const el = document.createElement("div");
     el.className = "toast " + a.level;
     el.innerHTML = `<div class="t"><span>${esc(a.title)}</span><button class="x" aria-label="Close">×</button></div>
@@ -256,7 +262,7 @@ function showToasts(){
 }
 function actionButtons(a){
   const L = {retry:"Retry", skip:"Skip", addfile:"Add file", link:"Open on YouTube", transcript:"Show transcript",
-             open_errors:"Open errors Excel", resume:"Resume", stop:"Stop"};
+             open_errors:"Open errors Excel", resume:"Resume", stop:"Stop", process_only:"Process downloaded files only"};
   return (a.actions||[]).map(x => `<button class="btn sm ${x==="resume"?"primary":""}" data-act="${x}">${L[x]||x}</button>`).join("")
     + (a.batch && route().name !== a.batch ? `<button class="btn sm" data-act="view">View batch</button>` : "");
 }
@@ -266,6 +272,7 @@ async function doAct(act, batch, item){
     if (act === "view") location.hash = "#/batch/" + B;
     else if (act === "resume") await post(`/api/batches/${B}/resume`);
     else if (act === "stop") await post(`/api/batches/${B}/stop`);
+    else if (act === "process_only") await post(`/api/batches/${B}/process_only`);
     else if (act === "retry") await post(`/api/batches/${B}/items/${item}/retry`);
     else if (act === "retryai") { if (confirm("Ask the AI again for this recording? Costs a few cents.")) await post(`/api/batches/${B}/items/${item}/retry?ai=1`) }
     else if (act === "skip") { const why = prompt("Skip this recording. Reason (optional):", ""); if (why === null) return; await post(`/api/batches/${B}/items/${item}/skip`, {why}) }
@@ -303,7 +310,44 @@ function banner(s){
       ${p.detail ? `<div class="det">${esc(p.detail)}</div>` : ""}
       <div class="det">Since ${esc(p.when)}. Nothing is lost: finished files stay, and it continues from where it stopped.</div></div>
     <div class="row">${p.code==="OFFLINE" ? `<span class="small">Resumes by itself</span>` : `<button class="btn" onclick="doAct('resume','${esc(s.name)}')">Resume</button>`}
+      ${["YT_BLOCK","YTDLP_OLD","DENO"].includes(p.code) ? `<button class="btn" onclick="doAct('process_only','${esc(s.name)}')">Process downloaded files only</button>` : ""}
       <button class="btn ghost" onclick="doAct('stop','${esc(s.name)}')">Stop</button></div></div>`;
+}
+
+/* ------------------------------------------------------------ file helpers */
+const AUDIO = /\.(m4a|mp3|wav|aac|ogg|opus|webm|flac|wma|mp4|mkv|mov|m4v|avi)$/i;
+const audioOnly = list => [...list].filter(f => AUDIO.test(f.name) && !f.name.startsWith(".") && !f.name.startsWith("~"))
+  .sort((a,b) => (a.webkitRelativePath||a._rel||a.name).localeCompare(b.webkitRelativePath||b._rel||b.name, undefined, {numeric:true}));
+async function droppedFiles(dt){        // a dropped folder (with subfolders) or loose files
+  const out = [], walk = async (entry, path) => {
+    if (entry.isFile) { const f = await new Promise((ok, no) => entry.file(ok, no)); f._rel = path + f.name; out.push(f) }
+    else if (entry.isDirectory) { const rd = entry.createReader(); let batch;
+      do { batch = await new Promise((ok, no) => rd.readEntries(ok, no)); for (const e of batch) await walk(e, path + entry.name + "/") } while (batch.length) }
+  };
+  const entries = [...dt.items].map(i => i.webkitGetAsEntry && i.webkitGetAsEntry()).filter(Boolean);
+  if (!entries.length) return [...dt.files];
+  for (const e of entries) await walk(e, "");
+  return out;
+}
+function sendFile(url, file, rel, onprog){
+  return new Promise((ok, no) => { const x = new XMLHttpRequest(); x.open("POST", url);
+    x.upload.onprogress = e => onprog && onprog(e.loaded);
+    x.onload = () => { let j = {}; try { j = JSON.parse(x.responseText) } catch(e){}
+      x.status < 300 ? ok(j) : no(new Error(j.detail || x.statusText)) };
+    x.onerror = () => no(new Error("The app is not reachable"));
+    const fd = new FormData(); fd.append("file", file); if (rel != null) fd.append("path", rel); x.send(fd) });
+}
+async function uploadAll(B, files, report){
+  const total = files.reduce((a,f)=>a+f.size,0); let sent = 0, added = 0, other = 0;
+  for (let k = 0; k < files.length; k++) {
+    const f = files[k], rel = f.webkitRelativePath || f._rel || f.name;
+    try { const r = await sendFile(`/api/batches/${encodeURIComponent(B)}/files`, f, rel,
+            l => report(k + l/f.size, files.length, `Adding ${k+1} of ${files.length}: ${rel} (${gb(sent+l)} of ${gb(total)})`));
+          r.result === "added" ? added++ : other++ }
+    catch(e) { other++; toast(`${f.name} not added`, e.message, "warn") }
+    sent += f.size;
+  }
+  report(files.length, files.length, `${added} added, ${other} left out`);
 }
 
 /* ------------------------------------------------------------ batches page */
@@ -315,13 +359,32 @@ function renderBatches(){
     <section class="panel" id="newbatch">
       <div class="row" style="justify-content:space-between"><h2>New batch</h2>
         <a class="small" href="/api/sample">Download the sample sheet</a></div>
-      <p class="muted small" style="margin:4px 0 12px">One Excel of YouTube links is one batch. Only the audio is downloaded, never the video.</p>
-      <div class="drop" id="drop" tabindex="0">Drop the batch Excel here, or click to choose it (.xlsx or .csv)</div>
-      <div id="upform" hidden style="margin-top:12px" class="row">
-        <span id="upname" class="small"></span>
-        <label class="row small">Batch name <input type="text" id="bname" style="width:180px"></label>
-        <button class="btn primary" id="create">Create batch</button>
-        <button class="btn" id="cancel">Cancel</button>
+      <div class="ways" role="tablist">
+        <button role="tab" class="way on" data-way="excel"><b>From an Excel of YouTube links</b><span>The app downloads the audio for you</span></button>
+        <button role="tab" class="way" data-way="folder"><b>From audio files you downloaded</b><span>m4a, mp3, wav, mp4 ... no YouTube needed</span></button>
+      </div>
+      <div id="way-excel">
+        <div class="drop" id="drop" tabindex="0">Drop the batch Excel here, or click to choose it (.xlsx or .csv)</div>
+        <div id="upform" hidden style="margin-top:12px" class="row">
+          <span id="upname" class="small"></span>
+          <label class="row small">Batch name <input type="text" id="bname" style="width:180px"></label>
+          <button class="btn primary" id="create">Create batch</button>
+          <button class="btn" id="cancel">Cancel</button>
+        </div>
+      </div>
+      <div id="way-folder" hidden>
+        <div class="drop" id="fdrop" tabindex="0">Drop a folder of audio files here, or click to choose the folder</div>
+        <div class="row small" style="margin-top:10px"><span class="muted">or, faster for big folders, type the folder path on this PC:</span>
+          <input type="text" id="fpath" placeholder="E:&#92;Manual_Downloads&#92;Batch_5" style="width:340px"></div>
+        <div class="row" style="margin-top:12px">
+          <span id="fsel" class="small"></span>
+          <label class="row small">Batch name <input type="text" id="fname" style="width:180px" placeholder="Batch_5"></label>
+          <label class="row small"><input type="checkbox" id="fauto" checked> Start processing straight away</label>
+          <button class="btn primary" id="fcreate">Create batch</button>
+        </div>
+        <div id="fprog" hidden style="margin-top:12px"><div class="track"><i id="fbar" style="width:0"></i></div><div class="small muted" id="ftext" style="margin-top:4px"></div></div>
+        <p class="small muted" style="margin:10px 0 0">Subfolders are included. The files are copied into the batch, your folder isn't changed.
+          The same file added twice, or already in another batch, is left out.</p>
       </div>
       <div class="flow"><span>Download audio</span><span>Transcribe</span><span>Find patients</span><span>Cut and beep names</span><span>Review and approve</span><span>Deliver</span></div>
     </section>
@@ -336,6 +399,41 @@ function renderBatches(){
     drop.ondragleave = () => drop.classList.remove("over");
     drop.ondrop = e => { e.preventDefault(); drop.classList.remove("over"); pick(e.dataTransfer.files[0]) };
     $("#cancel").onclick = () => { uploadFile = null; $("#upform").hidden = true };
+    document.querySelectorAll(".way").forEach(w => w.onclick = () => {
+      document.querySelectorAll(".way").forEach(x => x.classList.toggle("on", x === w));
+      $("#way-excel").hidden = w.dataset.way !== "excel"; $("#way-folder").hidden = w.dataset.way !== "folder" });
+    let ffiles = [];
+    const fin = document.createElement("input"); fin.type = "file"; fin.webkitdirectory = true; fin.multiple = true;
+    const fpick = list => { ffiles = audioOnly(list); const gbs = ffiles.reduce((a,f)=>a+f.size,0);
+      $("#fsel").textContent = ffiles.length ? `${ffiles.length} audio files, ${gb(gbs)}` : "No audio files in that folder";
+      const top = (ffiles[0] && (ffiles[0].webkitRelativePath||"").split("/")[0]) || "";
+      if (top && !$("#fname").value) api("/api/suggest_name?filename="+encodeURIComponent(top)).then(r => $("#fname").value = r.name);
+      $("#fpath").value = "" };
+    const fd_ = $("#fdrop");
+    fd_.onclick = () => fin.click(); fd_.onkeydown = e => { if (e.key==="Enter") fin.click() };
+    fin.onchange = () => fpick([...fin.files]);
+    fd_.ondragover = e => { e.preventDefault(); fd_.classList.add("over") };
+    fd_.ondragleave = () => fd_.classList.remove("over");
+    fd_.ondrop = async e => { e.preventDefault(); fd_.classList.remove("over"); fpick(await droppedFiles(e.dataTransfer)) };
+    $("#fpath").oninput = () => { if ($("#fpath").value) { ffiles = []; $("#fsel").textContent = "" } };
+    $("#fcreate").onclick = async () => {
+      const name = $("#fname").value.trim(), path = $("#fpath").value.trim(), auto = $("#fauto").checked;
+      if (!name) return toast("Give the batch a name", "For example Batch_5", "warn");
+      if (!path && !ffiles.length) return toast("Choose a folder first", "Or type its path on this PC.", "warn");
+      $("#fcreate").disabled = true;
+      try {
+        if (path) { const r = await post("/api/folder_batch", {name, path, autostart: auto});
+          toast(`${r.name} created`, `Copying ${r.files} files (${r.gb} GB) in the background.`, "ok");
+          location.hash = "#/batch/" + encodeURIComponent(r.name) }
+        else { const r = await post("/api/folder_batch", {name, count: ffiles.length});
+          $("#fprog").hidden = false;
+          await uploadAll(r.name, ffiles, (k, n, msg) => { $("#fbar").style.width = (k*100/n) + "%"; $("#ftext").textContent = msg });
+          const d = await post(`/api/batches/${encodeURIComponent(r.name)}/files_done`, {autostart: auto});
+          toast(`${r.name} created`, `${d.added} files added` + (d.duplicates ? `, ${d.duplicates} duplicates left out` : "") + (d.bad ? `, ${d.bad} unreadable` : "") + ".", "ok");
+          location.hash = "#/batch/" + encodeURIComponent(r.name) }
+      } catch(e) { toast("Batch not created", e.message, "warn") }
+      $("#fcreate").disabled = false;
+    };
     $("#create").onclick = async () => {
       const fd = new FormData(); fd.append("file", uploadFile); fd.append("name", $("#bname").value);
       $("#create").disabled = true;
@@ -352,7 +450,7 @@ function renderBatches(){
   $("#blist").innerHTML = OV.batches.length ? OV.batches.map(s => `
     <div class="panel bcard" onclick="location.hash='#/batch/${encodeURIComponent(s.name)}'" tabindex="0">
       <div><div class="bname">${esc(s.name)}</div><span class="pill s-${s.state}">${BSTATE[s.state]}</span>
-        <div class="small muted" style="margin-top:6px">${s.total} links</div></div>
+        <div class="small muted" style="margin-top:6px">${s.kind==="folder" ? `${s.total} audio files` : `${s.total} links`}</div></div>
       <div class="bars">
         <div class="bar"><span>Downloaded</span><div class="track dl"><i style="width:${s.dl_pct}%"></i></div><span class="num">${s.downloaded} / ${s.active}</span></div>
         <div class="bar"><span>Processed</span><div class="track"><i style="width:${s.proc_pct}%"></i></div><span class="num">${s.processed} / ${s.active}</span></div>
@@ -373,8 +471,10 @@ async function renderBatch(name){
   window._items = d.items;
   const s = d.summary, c = s.counts, m = $("#main"), y = window.scrollY;
   const n = s.total || 1;
-  const can = {start: ["ready","stopped","attention","review"].includes(s.state) && (c.waiting||c.downloaded),
+  const can = {start: ["ready","stopped","attention","review"].includes(s.state) && (c.waiting||c.downloaded) && !s.importing,
                stop: ["running","paused"].includes(s.state), approve: c.review > 0};
+  const live = ["running","paused","stopping"].includes(s.state);
+  if (!live) { s.eta_dl = null; s.eta_proc = null }
   const list = d.items.filter(i => FILTER === "all" || i.status === FILTER);
   m.innerHTML = `${banner(s)}
   <div class="row" style="justify-content:space-between;margin-bottom:14px">
@@ -384,7 +484,11 @@ async function renderBatch(name){
       ${can.start ? `<button class="btn primary" onclick="doAct('resume','${esc(s.name)}')">${s.state==="ready" ? "Start" : "Continue"}</button>` : ""}
       ${s.state==="paused" && s.pause && s.pause.code!=="OFFLINE" ? `<button class="btn primary" onclick="doAct('resume','${esc(s.name)}')">Resume</button>` : ""}
       ${can.stop ? `<button class="btn" onclick="if(confirm('Stop ${esc(s.name)}? Downloads stop now; recordings being processed finish first. Press Continue later to carry on.'))doAct('stop','${esc(s.name)}')">Stop</button>` : ""}
+      ${s.no_dl && c.waiting && s.state==="running" ? `<button class="btn" onclick="doAct('resume','${esc(s.name)}')">Download the rest too</button>` : ""}
+      ${!s.no_dl && s.kind!=="folder" && c.waiting && ["running"].includes(s.state) ? `<button class="btn" onclick="doAct('process_only','${esc(s.name)}')" title="Leave YouTube alone; process what is downloaded or added by hand">Process downloaded files only</button>` : ""}
       ${can.approve ? `<button class="btn" onclick="approveAll('${esc(s.name)}', ${c.review})">Approve all ${c.review} ready</button>` : ""}
+      ${s.sent ? "" : s.kind==="folder" ? `<button class="btn" onclick="addMore('${esc(s.name)}')">Add more files</button>`
+        : `<button class="btn" onclick="addDownloaded('${esc(s.name)}')" title="Files named with their number (V005.mp3) or containing the YouTube ID">Add downloaded files</button>`}
       <select class="btn" onchange="openThing('${esc(s.name)}', this.value); this.value=''" aria-label="Open">
         <option value="">Open...</option><option value="dir">Batch folder</option><option value="dl">Downloads folder</option>
         <option value="audio">Audio folder</option><option value="tx">Transcripts folder</option><option value="cam">Camera folder</option>
@@ -395,14 +499,19 @@ async function renderBatch(name){
   </div>
 
   <div class="timing">
-    <div><div class="small muted">Downloading audio</div>
+    ${s.kind==="folder" ? `<div><div class="small muted">Audio files added by hand</div>
+      <div class="big">${s.active}</div>
+      ${s.importing ? `<div class="track dl"><i style="width:${s.importing.total ? s.importing.done*100/s.importing.total : 0}%"></i></div>
+        <div class="small muted" style="margin-top:6px">Adding ${s.importing.done} of ${s.importing.total}...</div>`
+        : `<div class="small muted" style="margin-top:6px">${gb(s.bytes_done)} of audio. No YouTube downloads in this batch.</div>`}</div>` : `
+    <div><div class="small muted">Downloading audio${s.no_dl ? " (paused: processing downloaded files only)" : ""}</div>
       <div class="big">${s.downloaded} of ${s.active}</div>
       <div class="track dl"><i style="width:${s.dl_pct}%"></i></div>
-      <div class="small muted" style="margin-top:6px">${gb(s.bytes_done)}${s.speed ? `, ${(s.speed/1e6).toFixed(1)} MB/s` : ""}${s.eta_dl ? `, ${left(s.eta_dl)}` : s.downloaded>=s.active ? ", all downloaded" : ""}</div></div>
+      <div class="small muted" style="margin-top:6px">${gb(s.bytes_done)}${s.speed ? `, ${(s.speed/1e6).toFixed(1)} MB/s` : ""}${s.eta_dl && !s.no_dl ? `, ${left(s.eta_dl)}` : s.downloaded>=s.active ? ", all downloaded" : ""}</div></div>`}
     <div><div class="small muted">Processing (transcript, patients, cutting)</div>
       <div class="big">${s.processed} of ${s.active}</div>
       <div class="track"><i style="width:${s.proc_pct}%"></i></div>
-      <div class="small muted" style="margin-top:6px">${s.eta_proc ? left(s.eta_proc) : s.processed>=s.active ? "all processed" : "time shows after the first recording"}</div></div>
+      <div class="small muted" style="margin-top:6px">${s.eta_proc ? left(s.eta_proc) : !live && s.processed<s.active ? "press Continue to carry on" : s.processed>=s.active ? "all processed" : "time shows after the first recording"}</div></div>
     <div><div class="small muted">Whole batch</div>
       <div class="big">${["running","paused","stopping"].includes(s.state) ? (s.eta!=null ? "~" + clock(s.eta) : "estimating") : BSTATE[s.state]}</div>
       <div class="small">${["running","paused","stopping"].includes(s.state) && s.eta!=null ? `finishes in ${s.eta<60 ? "less than a minute" : "about " + dur(s.eta)}` : ""}</div>
@@ -412,7 +521,7 @@ async function renderBatch(name){
   <div class="facts" style="margin:16px 2px">
     <span><b>${s.patients}</b> patients</span><span><b>${s.patient_hours.toFixed(1)}</b> h of patient audio</span>
     <span><b>${s.camera}</b> camera-excluded</span><span><b>${s.beeps}</b> names, places and dates beeped</span>
-    <span><b>${s.audio_hours.toFixed(1)}</b> h downloaded</span>
+    <span><b>${s.audio_hours.toFixed(1)}</b> h of recordings</span>
   </div>
 
   <div class="rail">
@@ -423,7 +532,7 @@ async function renderBatch(name){
     </div>
     <div class="row small" style="margin-top:8px;justify-content:space-between">
       <span>${FILTER==="all" ? `Showing all ${d.items.length}` : `Showing ${list.length} ${SLABEL[FILTER].toLowerCase()} <a href="javascript:setFilter('all')">Show all</a>`}</span>
-      ${(d.dupes.length||d.invalid.length) ? `<span class="muted">${d.dupes.length+d.invalid.length} rows of the sheet were not added (repeated or no link): see the errors Excel</span>` : ""}
+      ${(d.dupes.length||d.invalid.length) ? `<span class="muted">${s.kind==="folder" ? `${d.dupes.length+d.invalid.length} files were left out (duplicates or unreadable)` : `${d.dupes.length+d.invalid.length} rows of the sheet were not added (repeated or no link)`}: see the errors Excel</span>` : ""}
     </div>
   </div>
 
@@ -442,22 +551,50 @@ function itemRow(B, it, locked){
   const A = (act, label, cls="") => `<button class="btn sm ${cls}" onclick="doAct('${act}','${esc(B)}','${it.code}')">${label}</button>`;
   let acts = "";
   if (!locked) {
-    if (it.status==="failed") acts = A("retry","Retry","primary") + A("skip","Skip") + (it.stage==="download" ? A("addfile","Add file") : (it.err && it.err.code==="NO_PATIENTS" ? A("transcript","Transcript") : ""));
+    if (it.status==="failed") acts = A("retry","Retry","primary") + A("skip","Skip") + (it.stage==="download" || !it.url ? A("addfile", it.url ? "Add file" : "Replace file") : "") + (it.err && it.err.code==="NO_PATIENTS" ? A("transcript","Transcript") : "");
+    else if (it.status==="waiting") acts = A("addfile","Add file") + A("skip","Skip");
     else if (it.status==="review") acts = A("review","Review") + A("approve","Approve","primary");
     else if (it.status==="approved") acts = A("review","View") + A("unapprove","Undo approve");
     else if (it.status==="skipped") acts = A("unskip","Restore");
-    else if (["waiting","downloaded"].includes(it.status)) acts = A("skip","Skip");
+    else if (it.status==="downloaded") acts = A("skip","Skip");
   } else if (["approved","review"].includes(it.status)) acts = A("review","View");
   const prob = it.status==="failed" && it.err ? `<div class="prob"><b>${esc(it.err.title)}.</b> ${esc(it.err.fix)}
       ${it.err.detail ? `<div class="muted small" style="margin-top:3px;word-break:break-word">${esc(it.err.detail.slice(0,240))}</div>` : ""}</div>` : "";
   return `<tr class="${it.status==="failed"?"fail":""}">
     <td class="num"><b>${it.code}</b></td>
-    <td><div class="title" title="${esc(it.title)}">${esc(it.title || "Title shows after download")}</div>
-      <a class="small" href="${esc(it.url)}" target="_blank" rel="noopener">${esc(it.url.replace("https://www.",""))}</a>${prob}</td>
+    <td><div class="title" title="${esc(it.title)}">${esc(it.title || (it.url ? "Title shows after download" : ""))}</div>
+      ${it.url ? `<a class="small" href="${esc(it.url)}" target="_blank" rel="noopener">${esc(it.url.replace("https://www.",""))}</a>` : ""}
+      ${it.orig ? `<div class="small muted title" title="${esc(it.orig)}">File: ${esc(it.orig)}</div>` : ""}${prob}</td>
     <td class="num">${it.duration ? hms(it.duration) : ""}</td>
     <td>${status}</td>
     <td class="num">${["review","approved"].includes(it.status) ? `${it.patients.length - cam}${cam ? ` <span class="small muted">+${cam} cam</span>` : ""}` : ""}</td>
     <td><div class="acts">${acts}</div></td></tr>`;
+}
+function pickFiles(folder){
+  return new Promise(ok => { const i = document.createElement("input"); i.type = "file"; i.multiple = true;
+    if (folder) i.webkitdirectory = true; i.accept = "audio/*,video/*,.m4a,.mp3,.wav,.mp4,.webm,.opus,.flac,.aac";
+    i.onchange = () => ok([...i.files]); i.click() });
+}
+async function addMore(B){
+  const how = confirm("Add a whole folder?\n\nOK = choose a folder (subfolders included)\nCancel = choose single files");
+  const files = audioOnly(await pickFiles(how)); if (!files.length) return toast("No audio files chosen", "", "warn");
+  await post(`/api/batches/${encodeURIComponent(B)}/files_start`, {count: files.length});
+  const t = toast(`Adding ${files.length} files to ${B}`, "Keep this page open until it says done.");
+  await uploadAll(B, files, () => {});
+  const d = await post(`/api/batches/${encodeURIComponent(B)}/files_done`, {autostart: true});
+  toast(`${B}: ${d.added} files in the batch`, (d.duplicates ? `${d.duplicates} duplicates left out. ` : "") + "Processing starts by itself.", "ok");
+  lastBatchJson = ""; tick();
+}
+async function addDownloaded(B){
+  alert("Choose the audio files you downloaded by hand for this batch.\n\nEach file name must start with its recording number (for example V005.mp3 or V005 knee pain.m4a), or contain the YouTube video ID. The errors Excel lists the numbers and links.");
+  const files = audioOnly(await pickFiles(false)); if (!files.length) return;
+  let ok = 0; const miss = [];
+  for (const [k, f] of files.entries()) {
+    try { const r = await sendFile(`/api/batches/${encodeURIComponent(B)}/match`, f);
+      r.matched ? ok++ : miss.push(f.name) } catch(e) { miss.push(`${f.name} (${e.message})`) }
+  }
+  toast(`${ok} of ${files.length} files matched`, miss.length ? `Not matched: ${miss.slice(0,6).join(", ")}${miss.length>6 ? ` and ${miss.length-6} more` : ""}. Rename them to start with their number, e.g. V005.mp3.` : "They will be processed next.", miss.length ? "warn" : "ok");
+  lastBatchJson = ""; tick();
 }
 function setFilter(k){ FILTER = FILTER===k ? "all" : k; lastBatchJson = ""; tick() }
 function openThing(B, v){ if(!v) return; if (v.startsWith("x:")) window.open(`/api/batches/${encodeURIComponent(B)}/xlsx/${v.slice(2)}`); else post(`/api/batches/${encodeURIComponent(B)}/open/${v}`).catch(e=>toast("Can't open", e.message, "warn")) }

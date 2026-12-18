@@ -22,6 +22,8 @@ from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, Str
 
 import core, engine  # noqa: E402
 
+tempfile.tempdir = str(engine.DATA)      # uploads are buffered next to the app, not on a full C: drive
+
 PORT = int(os.environ.get("PORT", 8780))
 app = FastAPI(title="CohortMP3 Studio")
 engine.load_batches()
@@ -101,6 +103,79 @@ def _act(fn, *a, **k):
         return fn(*a, **k) or {"ok": True}
     except Exception as e:
         _err(e)
+
+
+# ---------------------------------------------------------------- batches from hand-downloaded audio
+@app.post("/api/folder_batch")
+def folder_batch(body: dict = Body(...)):
+    try:
+        b = engine.create_folder_batch(body.get("name", ""))
+    except Exception as e:
+        _err(e)
+    if body.get("path"):
+        try:
+            return {"name": b["name"], **engine.import_path(b["name"], body["path"], bool(body.get("autostart", True)))}
+        except Exception as e:
+            with engine.LOCK: engine.BATCHES.pop(b["name"], None)
+            import shutil; shutil.rmtree(b["dir"], ignore_errors=True)
+            _err(e)
+    with engine.LOCK: b["_importing"] = {"done": 0, "total": int(body.get("count") or 0), "from": "browser"}
+    return {"name": b["name"]}
+
+
+@app.post("/api/batches/{name}/files")
+async def add_files(name: str, file: UploadFile = File(...), path: str = Form("")):
+    b = _batch(name)
+    fd, tmp = tempfile.mkstemp(suffix=Path(file.filename or "a.m4a").suffix, dir=engine.DATA)
+    with os.fdopen(fd, "wb") as f:
+        while chunk := await file.read(1 << 20):
+            f.write(chunk)
+    try:
+        res, msg = engine.import_file(b, tmp, path or file.filename, move=True)
+    except Exception as e:
+        Path(tmp).unlink(missing_ok=True); _err(e)
+    Path(tmp).unlink(missing_ok=True)
+    imp = b.get("_importing")
+    if imp: imp["done"] = imp.get("done", 0) + 1
+    return {"result": res, "msg": msg}
+
+
+@app.post("/api/batches/{name}/files_start")
+def files_start(name: str, body: dict = Body(default={})):
+    b = _batch(name)
+    with engine.LOCK: b["_importing"] = {"done": 0, "total": int(body.get("count") or 0), "from": "browser"}
+    return {"ok": True}
+
+
+@app.post("/api/batches/{name}/files_done")
+def files_done(name: str, body: dict = Body(default={})):
+    try:
+        return engine.finish_import(name, autostart=bool(body.get("autostart")))
+    except Exception as e:
+        _err(e)
+
+
+@app.post("/api/batches/{name}/import_path")
+def import_more(name: str, body: dict = Body(...)):
+    return _act(engine.import_path, name, body.get("path", ""), bool(body.get("autostart", True)))
+
+
+@app.post("/api/batches/{name}/match")
+async def match(name: str, file: UploadFile = File(...)):
+    fd, tmp = tempfile.mkstemp(suffix=Path(file.filename or "a.m4a").suffix, dir=engine.DATA)
+    with os.fdopen(fd, "wb") as f:
+        while chunk := await file.read(1 << 20):
+            f.write(chunk)
+    try:
+        r = engine.match_file(name, tmp, file.filename or "audio.m4a")
+    except Exception as e:
+        Path(tmp).unlink(missing_ok=True); _err(e)
+    Path(tmp).unlink(missing_ok=True)
+    return r
+
+
+@app.post("/api/batches/{name}/process_only")
+def b_process_only(name: str): return _act(engine.process_only, name)
 
 
 @app.post("/api/batches/{name}/start")

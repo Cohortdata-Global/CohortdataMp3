@@ -7,6 +7,17 @@ One app for the whole job. You upload an Excel of YouTube links, and the app dow
 3. The app cuts each patient into its own file, beeps out names, places and dates, and filters out camera mentions.
 4. The result is 32 kHz mono 16-bit WAVs, transcripts, and one metadata Excel per batch.
 
+## Two ways to make a batch
+
+- **From an Excel of YouTube links:** the app downloads the audio for you.
+- **From audio files you downloaded yourselves:** use this when YouTube keeps blocking. Pick or drop a folder, or type its path (for example `E:\Manual_Downloads\Batch_5`). Subfolders are included, and m4a, mp3, wav, mp4 and similar files all work. The files are copied into the batch, so your folder isn't changed. A file that is already in this batch or another one is left out.
+
+When YouTube blocks an Excel batch:
+
+- **Process downloaded files only:** keeps processing what's already downloaded and leaves YouTube alone.
+- **Download by hand:** download the rest yourselves and name each file with its recording number (for example `V005.mp3`; the errors Excel lists the numbers and links). Then click **Add downloaded files**, and the app matches each file to its recording.
+- **Continue:** press this later to let the app download whatever is still missing.
+
 ## Start
 
 - **Windows:** double-click `Start_CohortMP3_Studio_Windows.bat`.
